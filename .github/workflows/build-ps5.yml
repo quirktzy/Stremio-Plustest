@@ -1,0 +1,335 @@
+name: Build PS5 (PPSA74126)
+
+# =============================================================================
+# Stremio Plus 0.6.00 - native PS5 build & packaging
+# =============================================================================
+# This workflow only drives the repository's own documented build entry points
+# (BUILDING.md "Native PS5 build"):
+#
+#   bash build.sh deps   -> tools/setup-toolchain.sh + tools/setup-vlc.sh
+#   bash build.sh ps5    -> tools/setup-toolchain.sh + tools/setup-vlc.sh
+#                           + native/build.sh (compile, link, sign)
+#                           + native/pack.sh  (MkPFS .ffpfsc image)
+#
+# Nothing is downloaded from an invented URL here. Every archive, commit and
+# checksum is pinned inside the repository:
+#
+#   * PS5 Payload SDK v0.42            tools/setup-toolchain.sh (sha256 pinned)
+#   * PacBrew ports v0.40.2            tools/setup-toolchain.sh (sha256 pinned)
+#   * ps5-opengl SDK v1.0.0            tools/setup-toolchain.sh (archive +
+#                                      manifest sha256, with pinned mirrors)
+#   * ps5-native-app-boilerplate       commit f98de734b68b0b980d38ff03a330066afd6ae16d
+#     (ps5-native-tool converter/signer + libc.prx runtime; sha256 checked)
+#   * MkPFS                            6cb8313dfe0c988ac52617794553f343243d3a56
+#     (installed by the boilerplate's setup-packaging-dependencies.sh)
+#   * VLC 3.0.24 + FFmpeg 8.1.2 + 16 more media/TLS archives
+#                                      vendor/vlc-ps5/sources.json + sources.sha256
+#   * NASM 2.16.03, FreeType 2.13.3    bundled in source-archives/ (SHA256SUMS)
+#   * Host compiler                    Ubuntu 24.04 packages from BUILDING.md
+#                                      (clang-18 / lld-18 / llvm-18, etc.)
+#
+# Proprietary SDK pieces / secrets:
+#   * None are required. BUILDING.md states the build uses the public homebrew
+#     PS5 Payload SDK; there is no proprietary Sony SDK download. Signing is
+#     the boilerplate's homebrew `ps5-native-tool self --sign` (no Sony keys).
+#   * No repository secrets are consumed by this workflow. If your organisation
+#     supplies a pre-verified toolchain, point the build at it on a self-hosted
+#     runner through the standard environment variables documented in
+#     BUILDING.md ("To use an existing compatible toolchain"): PS5_PAYLOAD_SDK,
+#     PS5_OPENGL_PREFIX, BOILERPLATE_DIR (and optionally STREMIO_VLC_ROOT).
+#     The scripts still enforce the pinned revisions, manifests and checksums
+#     and reject unverified paths.
+#
+# Runner requirements:
+#   * Host unit tests always run on GitHub-hosted ubuntu-24.04.
+#   * The native PS5 job defaults to ubuntu-24.04, but a full VLC + FFmpeg
+#     cross-build is long (hours) and disk-heavy. A self-hosted Linux x64
+#     runner with the BUILDING.md packages installed and a warm .deps cache is
+#     strongly recommended: set repository variable PS5_RUNNER (single label,
+#     e.g. "self-hosted") or pass the `runner` input on manual dispatch.
+#   * The .deps cache is keyed on the pinning scripts/manifests and is restored
+#     before setup; it is best-effort (GitHub cache is capped at 10 GB/repo).
+#
+# Outputs (layout matches BUILDING.md and validation/release-0.6.00.json):
+#   dist/PPSA74126.zip                         folder archive (eboot.bin 0755)
+#   dist/PPSA74126.ffpfsc                      native image (MkPFS)
+#   dist/PPSA74126/                            unpacked app folder
+#   Stremio-Plus-<version>-symbols.zip         pie.elf + build audit logs
+#   build/ci/native/pie.elf                    matching ELF with line tables
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: >-
+          Runner label for the native PS5 build (single label, e.g. "self-hosted").
+          Empty uses repository variable PS5_RUNNER, then ubuntu-24.04.
+        required: false
+        default: ''
+        type: string
+      skip_native:
+        description: 'Only run the host unit tests (skip the native PS5 build and packaging)'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ps5-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TITLE_ID: PPSA74126
+  # Ubuntu 24.04 host prerequisites, verbatim from BUILDING.md "Prerequisites".
+  APT_PACKAGES: >-
+    build-essential clang-18 lld-18 llvm-18 libclang-rt-18-dev ccache
+    cmake ninja-build meson pkg-config git curl wget zip unzip python3-venv
+    autoconf automake libtool gettext autopoint bison flex patch xz-utils
+    libsdl2-dev libfreetype-dev libcurl4-openssl-dev libssl-dev zlib1g-dev
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+    libwebp-dev libfribidi-dev libegl-dev libgl-dev libgl1-mesa-dri ffmpeg
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Host-only unit tests: no PS5 SDK, console, account or Internet media needed.
+  # ---------------------------------------------------------------------------
+  host-tests:
+    name: Host unit tests (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      HOST_CC: clang-18
+      HOST_CXX: clang++-18
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install host prerequisites (BUILDING.md)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+
+      - name: Show host toolchain
+        run: |
+          clang-18 --version
+          clang++-18 --version
+          g++ --version | head -n1
+          pkg-config --modversion libcurl sdl2 egl gl
+          ffmpeg -version | head -n1
+
+      # The explicit unit test requested for CI: compiles src/stremio.cpp,
+      # src/http.cpp and src/util.cpp with tests/test_addon_protocol.cpp and
+      # exercises offline JSON + loopback HTTP (no PS5 SDK required).
+      - name: Unit test - add-on protocol (test_addon_protocol)
+        run: python3 tests/run_addon_protocol_tests.py
+
+      # Focused host checks listed in BUILDING.md "Release 0.6.00". They compile
+      # their own test binaries (clang-18, pkg-config sdl2/egl/gl, ffmpeg) and
+      # use Mesa's EGL surfaceless platform, so no X server is needed.
+      - name: Focused release checks (host)
+        run: |
+          set -euo pipefail
+          tests=(
+            run_release_identity_tests.py
+            run_metadata_storage_tests.py
+            run_ps5vdec_startup_tests.py
+            run_ps5vdec_dovi_tests.py
+            run_video_gl_tests.py
+            run_video_gl_allocation_tests.py
+            run_hdr_output_tests.py
+            run_truehd_tests.py
+            run_truehd_transport_tests.py
+            run_native_diagnostics_tests.py
+            run_native_import_shim_tests.py
+            run_vlc_input_diagnostic_tests.py
+            run_diag_server_tests.py
+          )
+          for test in "${tests[@]}"; do
+            echo "::group::$test"
+            python3 "tests/$test"
+            echo "::endgroup::"
+          done
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-test-reports
+          path: build/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Native PS5 build, signing and packaging using the repository's own scripts.
+  # ---------------------------------------------------------------------------
+  native-ps5:
+    name: Native PS5 build & package (PPSA74126)
+    needs: host-tests
+    if: ${{ !inputs.skip_native }}
+    # Single label. Override with the `runner` input or repository variable
+    # PS5_RUNNER (self-hosted runner strongly recommended for the full build).
+    runs-on: ${{ inputs.runner || vars.PS5_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    env:
+      BUILD_JOBS: 4
+      BUILD_DIR: ${{ github.workspace }}/build/ci
+      OUT_DIR: ${{ github.workspace }}/dist
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space (GitHub-hosted runners only)
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install host prerequisites (BUILDING.md)
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1 && { [ "$(id -u)" -eq 0 ] || command -v sudo >/dev/null 2>&1; }; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+            export DEBIAN_FRONTEND=noninteractive
+            $SUDO apt-get update
+            # shellcheck disable=SC2086
+            $SUDO apt-get install -y --no-install-recommends $APT_PACKAGES
+          else
+            echo "Non-apt/self-hosted runner: relying on BUILDING.md prerequisites already being installed."
+          fi
+
+      - name: Verify required host tools
+        run: |
+          set -euo pipefail
+          missing=0
+          for tool in clang-18 clang++-18 llvm-config-18 llvm-ar-18 ld.lld-18 \
+                      cmake ninja make pkg-config python3 git curl wget unzip tar \
+                      sha256sum zip autoconf automake libtool bison flex patch; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::Missing host tool '$tool' - install the BUILDING.md prerequisites"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+          echo "clang-18: $(clang-18 --version | head -n1)"
+          echo "llvm-config-18: $(llvm-config-18 --version)"
+
+      - name: Prepare .deps directory
+        run: mkdir -p .deps
+
+      - name: Restore pinned dependency cache (.deps)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: ps5-deps-${{ runner.os }}-${{ hashFiles('tools/setup-toolchain.sh', 'tools/setup-vlc.sh', 'tools/toolchain-env.sh', 'vendor/vlc-ps5/**', 'source-archives/SHA256SUMS') }}
+          restore-keys: |
+            ps5-deps-${{ runner.os }}-
+
+      - name: Verify bundled source archives and seed VLC download cache
+        run: |
+          set -euo pipefail
+          (cd source-archives && sha256sum --check SHA256SUMS)
+          mkdir -p .deps/vlc/dl
+          cp source-archives/nasm-2.16.03.tar.xz source-archives/freetype-2.13.3.tar.xz .deps/vlc/dl/
+
+      # Downloads and checksum-verifies the pinned public SDK v0.42, PacBrew
+      # v0.40.2, ps5-opengl v1.0.0, the pinned boilerplate commit, and builds
+      # the pinned static VLC 3.0.24 / FFmpeg 8.1.2 engine for PS5.
+      - name: Build pinned PS5 toolchain and static VLC engine (build.sh deps)
+        run: bash build.sh deps
+
+      # Runs setup (idempotent) -> prospero-cmake compile -> link with
+      # prospero-lld -> import/startup audits -> homebrew sign -> dist/PPSA74126/
+      # + dist/PPSA74126.zip -> MkPFS pack -> dist/PPSA74126.ffpfsc.
+      - name: Compile, sign and package PS5 title (build.sh ps5)
+        run: bash build.sh ps5
+
+      - name: Verify release layout and record checksums
+        id: verify
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^project(stremio-ps5 VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n1)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          for f in \
+            "dist/$TITLE_ID.zip" \
+            "dist/$TITLE_ID.ffpfsc" \
+            "dist/$TITLE_ID/eboot.bin" \
+            "dist/$TITLE_ID/sce_module/libc.prx" \
+            "dist/$TITLE_ID/sandbox-elevator.elf" \
+            "dist/$TITLE_ID/download-writer.elf" \
+            "dist/$TITLE_ID/build-receipt.json" \
+            "build/ci/native/pie.elf"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing expected release output: $f"
+              exit 1
+            fi
+          done
+          sha256sum "dist/$TITLE_ID.zip" "dist/$TITLE_ID.ffpfsc" "build/ci/native/pie.elf" | tee release-sha256.txt
+          {
+            echo "## Stremio Plus ${VERSION} - PS5 release artifacts"
+            echo ''
+            echo '| Artifact | Size (bytes) | SHA-256 |'
+            echo '| --- | ---: | --- |'
+            for f in "dist/$TITLE_ID.zip" "dist/$TITLE_ID.ffpfsc" "build/ci/native/pie.elf"; do
+              printf '| `%s` | %s | `%s` |\n' "$f" "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+            echo ''
+            echo "Title ID: \`$TITLE_ID\` | Version: \`$VERSION\` | Folder: \`dist/$TITLE_ID/\`"
+            echo ''
+            echo '> The folder ZIP preserves `0755` on `eboot.bin` and `sce_module/libc.prx`.'
+            echo '> Re-apply those modes if you deploy the unpacked folder artifact.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package diagnostic symbols (pie.elf + build audit logs)
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.verify.outputs.version }}"
+          (cd build/ci/native && zip -qr "$GITHUB_WORKSPACE/Stremio-Plus-${VERSION}-symbols.zip" \
+            pie.elf eboot.elf compile.log imports.log native-libc.json \
+            native-startup-audit.json native-process.json \
+            vlc-dependencies.sha256 source-tree.sha256)
+          ls -l "Stremio-Plus-${VERSION}-symbols.zip"
+
+      - name: Upload release ZIP, FFPFSC image and symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stremio-Plus-${{ steps.verify.outputs.version }}-ps5
+          path: |
+            dist/${{ env.TITLE_ID }}.zip
+            dist/${{ env.TITLE_ID }}.ffpfsc
+            Stremio-Plus-${{ steps.verify.outputs.version }}-symbols.zip
+            release-sha256.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload unpacked application folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stremio-Plus-${{ steps.verify.outputs.version }}-ps5-folder
+          path: dist/${{ env.TITLE_ID }}/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
