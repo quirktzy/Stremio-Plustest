@@ -148,7 +148,7 @@ Install the host compiler, development libraries, and packaging tools:
 sudo apt-get update
 sudo apt-get install build-essential clang-18 lld-18 llvm-18 libclang-rt-18-dev ccache \
   cmake ninja-build meson pkg-config git curl wget zip unzip python3-venv \
-  autoconf automake libtool gettext autopoint bison flex patch xz-utils \
+  autoconf automake libtool libtool-bin gettext autopoint bison flex patch xz-utils \
   libsdl2-dev libfreetype-dev libcurl4-openssl-dev libssl-dev zlib1g-dev \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
   libwebp-dev libfribidi-dev libegl-dev libgl-dev libgl1-mesa-dri ffmpeg
