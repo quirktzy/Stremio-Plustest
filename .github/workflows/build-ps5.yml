@@ -119,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3
           # shellcheck disable=SC2086
           sudo apt-get install -y --no-install-recommends $APT_PACKAGES
 
@@ -208,30 +208,35 @@ jobs:
       - name: Install host prerequisites (BUILDING.md)
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
           if command -v apt-get >/dev/null 2>&1 && { [ "$(id -u)" -eq 0 ] || command -v sudo >/dev/null 2>&1; }; then
             SUDO=""
             if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-            export DEBIAN_FRONTEND=noninteractive
-            $SUDO apt-get update
+            $SUDO apt-get update -o Acquire::Retries=3
             # shellcheck disable=SC2086
             $SUDO apt-get install -y --no-install-recommends $APT_PACKAGES
           else
-            echo "Non-apt/self-hosted runner: relying on BUILDING.md prerequisites already being installed."
+            echo "Non-apt/self-hosted runner: checking existing host prerequisites."
           fi
 
       - name: Verify required host tools
         run: |
           set -euo pipefail
+          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
           missing=0
           for tool in clang-18 clang++-18 llvm-config-18 llvm-ar-18 ld.lld-18 \
                       cmake ninja make pkg-config python3 git curl wget unzip tar \
-                      sha256sum zip autoconf automake libtool bison flex patch; do
+                      sha256sum zip autoconf automake libtool libtoolize bison flex patch; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "::error::Missing host tool '$tool' - install the BUILDING.md prerequisites"
               missing=1
             fi
           done
-          if [ "$missing" -ne 0 ]; then exit 1; fi
+          if [ "$missing" -ne 0 ]; then
+            echo "PATH=$PATH"
+            dpkg -l | grep -E 'libtool|autoconf|automake' || true
+            exit 1
+          fi
           echo "clang-18: $(clang-18 --version | head -n1)"
           echo "llvm-config-18: $(llvm-config-18 --version)"
 
@@ -333,3 +338,4 @@ jobs:
           if-no-files-found: error
           compression-level: 6
           retention-days: 14
+```[cite: 6]
