@@ -42,8 +42,14 @@ void manifest_routing() {
 	input = manifest();
 	input["types"] = json::array();
 	expect(parse_addon(input, addon.transport_url, addon) &&
-	       addon.supports("stream", "movie", "tt0123456") && addon.supports("stream", "anime", "kitsu:1"),
+	       addon.supports("stream", "movie", "tt0123456") && addon.supports("stream", "anime", "tt0123456"),
 	       "shorthand resources with no top-level types accept any type");
+	expect(!addon.supports("stream", "anime", "kitsu:1"),
+	       "shorthand resources with no top-level types still inherit global idPrefixes");
+	input.erase("idPrefixes");
+	expect(parse_addon(input, addon.transport_url, addon) &&
+	       addon.supports("stream", "anime", "kitsu:1"),
+	       "shorthand resources with no top-level types or prefixes accept any type and ID");
 
 	// Shape from Torrentio's actual manifest builder: Debrid catalogs exist
 	// even though resources contains only stream/meta and the type is other.
