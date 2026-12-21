@@ -2,7 +2,7 @@
 """Compile the real C++ backend and test it with offline JSON + loopback HTTP.
 
 No provider account, Internet access, media downloads or PS5 SDK are required.
-Host prerequisites: Python 3, a C++17 compiler and libcurl development files.
+Host prerequisites: Python 3, a C++17 compiler and libcurl + zlib development files.
 """
 import argparse
 import gzip
@@ -124,7 +124,8 @@ def main():
         command = [os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-Wall", "-Wextra", "-Wpedantic", "-pthread",
                    "-I" + str(project / "src"), "-I" + str(project / "third_party"),
                    str(project / "tests/test_addon_protocol.cpp"), str(project / "src/stremio.cpp"),
-                   str(project / "src/http.cpp"), str(project / "src/util.cpp"), "-o", str(binary), *curl_flags]
+                   str(project / "src/http.cpp"), str(project / "src/util.cpp"), "-o", str(binary),
+                   *curl_flags, "-lz"]
         subprocess.run(command, check=True)
         if args.no_http:
             subprocess.run([str(binary)], check=True)
