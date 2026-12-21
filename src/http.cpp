@@ -1,6 +1,7 @@
 #include "http.h"
 
 #include <curl/curl.h>
+#include <zlib.h>
 #include <algorithm>
 #include <limits>
 
@@ -226,7 +227,35 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 	curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 	curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 #endif
-	curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");  // whatever curl was built with (gzip, br)
+	static const std::string accept_encoding = []() {
+		const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+		std::string value;
+		if (info) {
+			auto add = [&](const char* name, unsigned int feature) {
+				if (info->features & feature) {
+					if (!value.empty()) value += ", ";
+					value += name;
+				}
+			};
+#ifdef CURL_VERSION_GZIP
+			add("gzip", CURL_VERSION_GZIP);
+#elif defined(CURL_VERSION_LIBZ)
+			add("gzip", CURL_VERSION_LIBZ);
+#endif
+#ifdef CURL_VERSION_DEFLATE
+			add("deflate", CURL_VERSION_DEFLATE);
+#endif
+#ifdef CURL_VERSION_BROTLI
+			add("br", CURL_VERSION_BROTLI);
+#endif
+#ifdef CURL_VERSION_ZSTD
+			add("zstd", CURL_VERSION_ZSTD);
+#endif
+		}
+		if (value.empty()) value = "identity";
+		return value;
+	}();
+	curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, accept_encoding.c_str());
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, std::max(timeout_s, 1L));
 	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
@@ -269,11 +298,51 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		     ip && *ip ? ip : "none");
 	}
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
+	if ((r.status == 429 || r.status == 403) && r.error.empty()) {
+		dlog("http: %s %s -> HTTP %ld (%s)", post_body ? "POST" : "GET", http_log_target(url).c_str(), r.status,
+		     r.status == 429 ? "rate limited" : "forbidden: authentication or region restriction");
+	}
 	char* ct = nullptr;
 	if (curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct) r.content_type = ct;
 	if (hdrs) curl_slist_free_all(hdrs);
 	curl_easy_cleanup(c);
 	return r;
+}
+
+std::string maybe_gunzip(const std::string& body, size_t max_output_bytes) {
+	if (body.size() < 2 || (unsigned char)body[0] != 0x1f || (unsigned char)body[1] != 0x8b) return body;
+	z_stream zs{};
+	if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return {};
+	std::string out;
+	char buf[32768];
+	size_t offset = 0;
+	int rc = Z_OK;
+	while (rc == Z_OK) {
+		if (zs.avail_in == 0) {
+			if (offset >= body.size()) break;
+			const size_t chunk = std::min<size_t>(body.size() - offset, std::numeric_limits<uInt>::max());
+			zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(body.data() + offset));
+			zs.avail_in = static_cast<uInt>(chunk);
+			offset += chunk;
+		}
+		zs.next_out = reinterpret_cast<Bytef*>(buf);
+		zs.avail_out = sizeof(buf);
+		rc = inflate(&zs, Z_NO_FLUSH);
+		if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+			inflateEnd(&zs);
+			return {};
+		}
+		const size_t produced = sizeof(buf) - zs.avail_out;
+		if (produced > max_output_bytes - std::min(max_output_bytes, out.size())) {
+			inflateEnd(&zs);
+			return {};
+		}
+		out.append(buf, produced);
+		if (rc == Z_STREAM_END) break;
+		if (rc == Z_BUF_ERROR && zs.avail_in == 0 && offset >= body.size()) break;
+	}
+	inflateEnd(&zs);
+	return out;
 }
 
 HttpResponse http_get(const std::string& url, long timeout_s, const std::atomic<bool>* cancel,

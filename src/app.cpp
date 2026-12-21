@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
+#include <unistd.h>
 
 #include "artcache.h"
 #include "calendar_date.h"
@@ -13,6 +15,45 @@
 #include "ui_language.h"
 #include "tasks.h"
 #include "torrent/engine.h"
+
+static bool write_json_atomic(const std::string& path, const std::string& data, bool keep_backup = true) {
+	static std::mutex write_mutex;
+	std::lock_guard<std::mutex> lock(write_mutex);
+	const std::string tmp = path + ".tmp";
+	FILE* f = fopen(tmp.c_str(), "wb");
+	if (!f) return false;
+	bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+	if (ok) ok = fflush(f) == 0;
+	if (ok) ok = ::fsync(fileno(f)) == 0;
+	if (fclose(f) != 0) ok = false;
+	if (!ok) {
+		remove(tmp.c_str());
+		return false;
+	}
+	if (keep_backup && file_exists(path)) {
+		std::string previous;
+		if (read_file(path, previous) && !json::parse(previous, nullptr, false).is_discarded()) {
+			const std::string bak = path + ".bak", bak_tmp = bak + ".tmp";
+			FILE* b = fopen(bak_tmp.c_str(), "wb");
+			if (b) {
+				bool bak_ok = fwrite(previous.data(), 1, previous.size(), b) == previous.size();
+				if (bak_ok) bak_ok = fflush(b) == 0;
+				if (bak_ok) bak_ok = ::fsync(fileno(b)) == 0;
+				if (fclose(b) != 0) bak_ok = false;
+				if (!bak_ok || rename(bak_tmp.c_str(), bak.c_str()) != 0) remove(bak_tmp.c_str());
+			}
+		}
+	}
+	if (rename(tmp.c_str(), path.c_str()) != 0) {
+		// Some file systems refuse to rename over an existing file.
+		remove(path.c_str());
+		if (rename(tmp.c_str(), path.c_str()) != 0) {
+			remove(tmp.c_str());
+			return false;
+		}
+	}
+	return true;
+}
 
 Item item_from_meta_json(const json& j) {
 	Item it;
@@ -134,7 +175,15 @@ void App::load_settings() {
 #endif
 	settings_.ui_language = resolve_ui_language(settings_.ui_language_mode, system_ui_language_);
 	json j;
-	if (load_json(data_dir_ + "/settings.json", j)) {
+	const std::string settings_path = data_dir_ + "/settings.json";
+	bool settings_loaded = load_json(settings_path, j);
+	if (!settings_loaded && file_exists(settings_path + ".bak") &&
+	    load_json(settings_path + ".bak", j)) {
+		dlog("settings.json is unreadable; restored from settings.json.bak");
+		settings_loaded = true;
+		write_json_atomic(settings_path, j.dump(1, '\t'), false);
+	}
+	if (settings_loaded) {
 #ifndef PLATFORM_PS5_NATIVE
 		settings_.server_url = jstr(j, "server_url");
 		settings_.builtin_torrents = jbool(j, "builtin_torrents", settings_.builtin_torrents);
@@ -211,7 +260,12 @@ void App::load_settings() {
 	std::string cfg_path = data_dir_ + "/config.json";
 	if (!file_exists(cfg_path)) cfg_path = base_dir_ + "/config.json";
 	if (file_exists(cfg_path)) {
-		if (!load_json(cfg_path, cfg, &err)) {
+		bool cfg_ok = load_json(cfg_path, cfg, &err);
+		if (!cfg_ok && file_exists(cfg_path + ".bak") && load_json(cfg_path + ".bak", cfg)) {
+			dlog("config.json is unreadable; using config.json.bak");
+			cfg_ok = true;
+		}
+		if (!cfg_ok) {
 			config_note_ = "config.json is not valid JSON (" + err + ")";
 		} else {
 #ifndef PLATFORM_PS5_NATIVE
@@ -292,7 +346,7 @@ void App::flush_settings(bool synchronous) {
     auto write = [j = std::move(j), path, mutex, epoch, version]() {
         std::lock_guard<std::mutex> lock(*mutex);
         if (epoch->load() != version) return true;
-        return save_json(path, j);
+        return write_json_atomic(path, j.dump(1, '\t'));
     };
     settings_pending_ = false;
     if (synchronous) { write(); return; }
@@ -502,7 +556,8 @@ void App::load_library() {
 		              }
 		              if (!r.ok) {
 		                  library_initial_settled_ = true;
-			              show_toast("Could not load your library: " + r.error);
+		                  dlog("library load failed: %s", r.error.c_str());
+			              if (!watching_) show_toast("Could not load your library: " + r.error);
 			              return;
 		              }
 		              library_.clear();

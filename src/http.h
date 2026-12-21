@@ -25,6 +25,8 @@ HttpResponse http_post_json(const std::string& url, const std::string& body, lon
                             const std::atomic<bool>* cancel = nullptr, size_t max_body_bytes = 64u * 1024 * 1024);
 
 bool http_valid_url(const std::string& url);
+// Defensive gzip decoding for servers/proxies that ignore Accept-Encoding.
+std::string maybe_gunzip(const std::string& body, size_t max_output_bytes = 32u * 1024 * 1024);
 // URL paths and queries can contain addon, Debrid and account credentials.
 std::string http_log_target(const std::string& url);
 

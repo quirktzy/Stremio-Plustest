@@ -849,8 +849,19 @@ void App::watch_select_sub(int idx) {
 			    }
 			    if (body.empty()) {
 				    HttpResponse h = http_get(resolved_url, 30, cancel.get(), {}, 8u * 1024 * 1024);
-				    if (!h.ok()) { r.error = h.describe(); return r; }
-				    body = std::move(h.body);
+				    if (!h.ok()) {
+					    if (h.status == 429) r.error = "Subtitle provider rate limit reached (HTTP 429)";
+					    else if (h.status == 403)
+						    r.error = "Subtitle provider denied access (HTTP 403: authentication or region restriction)";
+					    else r.error = h.describe();
+					    return r;
+				    }
+				    std::string raw = std::move(h.body);
+				    body = maybe_gunzip(raw);
+				    if (body.empty() && !raw.empty()) {
+					    r.error = "Subtitle file could not be decompressed";
+					    return r;
+				    }
 			    }
 			    r.cues = parse_subtitle_file(to_utf8(body, lang));
 			    if (r.cues.empty()) r.error = "That subtitle file is empty or unreadable";

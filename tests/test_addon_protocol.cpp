@@ -39,6 +39,11 @@ void manifest_routing() {
 	input["resources"][0].erase("types");
 	expect(parse_addon(input, addon.transport_url, addon) && !addon.supports("stream", "series", "tt5"),
 	       "missing full types follows Stremio core behavior");
+	input = manifest();
+	input["types"] = json::array();
+	expect(parse_addon(input, addon.transport_url, addon) &&
+	       addon.supports("stream", "movie", "tt0123456") && addon.supports("stream", "anime", "kitsu:1"),
+	       "shorthand resources with no top-level types accept any type");
 
 	// Shape from Torrentio's actual manifest builder: Debrid catalogs exist
 	// even though resources contains only stream/meta and the type is other.
@@ -83,10 +88,11 @@ void catalog_extras_and_urls() {
 	expect(catalog.default_extras() == AddonExtras{{"genre", "Drama"}}, "required enum gets explicit first default");
 	expect(addon.configure_url() == "https://addon.example/s/token/config%2Fopaque/configure?auth=A%2BB", "configuration URL preserves token path and query");
 	const auto encoded = addon.resource_url_with_extras("catalog", "custom/type", "id:/%è", {{"search", "Lupin & Jigen+ #="}, {"skip", "100"}});
-	expect(encoded == "https://addon.example/s/token/config%2Fopaque/catalog/custom%2Ftype/id%3A%2F%25%C3%A8/search=Lupin%20%26%20Jigen%2B%20%23%3D&skip=100.json?auth=A%2BB",
+	expect(encoded == "https://addon.example/s/token/config%2Fopaque/catalog/custom%2Ftype/id:%2F%25%C3%A8/search=Lupin%20%26%20Jigen%2B%20%23%3D&skip=100.json?auth=A%2BB",
 	       "path components and extras encoded once; configured prefix/query unchanged");
 	expect(addon.resource_url("stream", "series", "kitsu:123:4") ==
-	       "https://addon.example/s/token/config%2Fopaque/stream/series/kitsu%3A123%3A4.json?auth=A%2BB", "video ID stays in its own ID space");
+	       "https://addon.example/s/token/config%2Fopaque/stream/series/kitsu:123:4.json?auth=A%2BB",
+	       "video ID stays in its own ID space and colons are preserved");
 	expect(addon.resource_url("catalog", "series", "x", "search=../x").empty(), "legacy raw extras cannot insert path separators");
 	expect(addon.resource_url("catalog", "series", "x", "search=x%2Fy").find("search=x%2Fy.json") != std::string::npos,
 	       "already-encoded legacy extras are not encoded twice");

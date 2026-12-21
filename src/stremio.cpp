@@ -80,6 +80,17 @@ static std::string encode_component(const std::string& value) {
 	return result;
 }
 
+static std::string encode_path_segment(const std::string& value) {
+	static const char* hex = "0123456789ABCDEF";
+	std::string result;
+	for (unsigned char c : value) {
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    c == '-' || c == '_' || c == '.' || c == '~' || c == ':') result += char(c);
+		else { result += '%'; result += hex[c >> 4]; result += hex[c & 15]; }
+	}
+	return result;
+}
+
 static bool url_decode(const std::string& value, std::string& out) {
 	out.clear();
 	for (size_t i = 0; i < value.size(); ++i) {
@@ -299,8 +310,9 @@ bool Addon::supports(const std::string& resource, const std::string& type, const
 	}
 	for (const auto& r : resources) {
 		if (r.name != resource) continue;
-		const auto& accepted_types = r.full ? r.types : types;
-		if (std::find(accepted_types.begin(), accepted_types.end(), type) == accepted_types.end()) continue;
+		if (r.full) {
+			if (std::find(r.types.begin(), r.types.end(), type) == r.types.end()) continue;
+		} else if (!types.empty() && std::find(types.begin(), types.end(), type) == types.end()) continue;
 		const auto& prefixes = r.full ? r.id_prefixes : id_prefixes;
 		if (prefixes.empty()) return true;
 		for (const auto& p : prefixes)
@@ -312,7 +324,8 @@ bool Addon::supports(const std::string& resource, const std::string& type, const
 std::string Addon::resource_url(const std::string& resource, const std::string& type, const std::string& id,
                                 const std::string& extra) const {
 	if (base.empty() || resource.empty() || type.empty() || id.empty() || !encoded_extras_valid(extra)) return "";
-	std::string u = base + "/" + encode_component(resource) + "/" + encode_component(type) + "/" + encode_component(id);
+	std::string u = base + "/" + encode_path_segment(resource) + "/" + encode_path_segment(type) + "/" +
+	                encode_path_segment(id);
 	if (!extra.empty()) u += "/" + extra;
 	return u + ".json" + transport_query;
 }

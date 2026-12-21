@@ -153,7 +153,7 @@ void App::flush_library_changes() {
 		              }
 		              if (!result.ok) {
 			              dlog("library update failed: %s", result.error.c_str());
-			              show_toast(settings_.ui_language == "it"
+			              if (!watching_) show_toast(settings_.ui_language == "it"
 			                  ? "Impossibile aggiornare la libreria. Riprova."
 			                  : "Could not update your library. Try again.", 5);
 		              }

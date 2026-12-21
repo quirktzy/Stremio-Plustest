@@ -221,9 +221,14 @@ static std::vector<Cue> parse_microdvd(const std::vector<std::string>& lines) {
 }
 
 std::vector<Cue> parse_subtitle_file(const std::string& text) {
-	auto lines = lines_of(text);
+	std::string stripped;
+	const bool has_bom = text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
+	                     (unsigned char)text[2] == 0xBF;
+	if (has_bom) stripped = text.substr(3);
+	const std::string& source = has_bom ? stripped : text;
+	auto lines = lines_of(source);
 	std::vector<Cue> cues;
-	bool ass = text.find("[Script Info]") != std::string::npos || text.find("\nDialogue:") != std::string::npos;
+	bool ass = source.find("[Script Info]") != std::string::npos || source.find("\nDialogue:") != std::string::npos;
 	if (ass) cues = parse_ass(lines);
 	if (cues.empty()) cues = parse_srt_vtt(lines);
 	if (cues.empty()) cues = parse_microdvd(lines);
